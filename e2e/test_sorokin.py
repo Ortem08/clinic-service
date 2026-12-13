@@ -40,15 +40,21 @@ def submit_interval(
     end: str,
     break_start: str = "",
     break_end: str = "",
-) -> None:
-    """Заполняет интервал и отправляет форму."""
+) -> int:
+    """Заполняет интервал, отправляет форму и возвращает код ответа сервера."""
     page.get_by_label("Начало интервала").fill(start)
     page.get_by_label("Окончание интервала").fill(end)
     if break_start:
         page.get_by_label("Перерыв с").fill(break_start)
     if break_end:
         page.get_by_label("Перерыв до").fill(break_end)
-    page.get_by_role("button", name="Создать слоты").click()
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "POST" and response.url.endswith("/schedule/manage")
+        )
+    ) as response_info:
+        page.get_by_role("button", name="Создать слоты").click()
+    return response_info.value.status
 
 
 def open_schedule(page: Page, day: str) -> Locator:
@@ -111,15 +117,18 @@ def test_tc2_break_outside_interval_is_rejected(server: str, page: Page) -> None
     Данные: интервал 09:00–11:00, перерыв 10:30–11:30 (окончание перерыва позже
     окончания интервала).
     Шаги: заполнить форму и отправить её, затем открыть расписание на эту дату.
-    Ожидаемый результат: форма остаётся открытой с кодом 422 и сообщением «Перерыв
+    Ожидаемый результат: форма остаётся открытой и показывает сообщение «Перерыв
     должен находиться внутри рабочего интервала.», введённые значения сохранены,
     слоты не созданы — «На эту дату нет расписания».
     """
     day = day_after(20)
     open_manage_form(page, day)
 
-    submit_interval(page, start="09:00", end="11:00", break_start="10:30", break_end="11:30")
+    status = submit_interval(
+        page, start="09:00", end="11:00", break_start="10:30", break_end="11:30"
+    )
 
+    assert status == 422
     expect(page.get_by_role("alert")).to_have_text(
         "Перерыв должен находиться внутри рабочего интервала."
     )
@@ -133,33 +142,62 @@ def test_tc2_break_outside_interval_is_rejected(server: str, page: Page) -> None
     expect(page.get_by_text("На эту дату нет расписания")).to_be_visible()
 
 
-def test_tc3_single_thirty_minute_interval_next_to_existing_slot(server: str, page: Page) -> None:
-    """TC-3. Граничный: ровно 30 минут встык к существующему слоту.
+def test_tc3_thirty_minute_boundary(server: str, page: Page) -> None:
+    """TC-3. Граничный: ровно 30 минут встык к слоту и интервал короче 30 минут.
 
     Предусловие: демо-база, поликлиника №01, врач Соколова Анна Сергеевна,
     дата «сегодня + 5 дней»; у врача на этот день уже есть слоты, в том числе
     10:30–11:00 (всего 6 слотов, все свободны).
-    Данные: интервал 11:00–11:30 без перерыва — ровно один слот, начинается в момент
-    окончания существующего слота 10:30–11:00.
-    Шаги: создать интервал, открыть расписание на дату.
-    Ожидаемый результат: уведомление «Создано слотов: 1.», ошибки пересечения нет,
-    появляется свободный слот 11:00–11:30 сразу после 10:30–11:00, у врача за день
-    становится 7 слотов, прежние слоты на месте.
+    Данные: допустимая сторона границы — интервал 11:00–11:30 без перерыва: ровно
+    один слот, начинается в момент окончания существующего слота 10:30–11:00;
+    недопустимая сторона — интервал 10:30–10:30 нулевой длины (ближайшее к границе
+    значение меньше 30 минут, доступное в форме с шагом 30 минут).
+    Шаги: создать интервал 11:00–11:30 и открыть расписание; затем отправить
+    интервал 10:30–10:30 и снова открыть расписание.
+    Ожидаемый результат: для 11:00–11:30 — уведомление «Создано слотов: 1.»,
+    ошибки пересечения нет, у врача ровно 7 слотов в порядке 09:00, 09:30, 10:00,
+    10:30, 11:00, 14:00, 14:30; новая строка 11:00–11:30 свободна и идёт сразу
+    после 10:30–11:00, прежние слоты на месте. Для 10:30–10:30 — форма остаётся
+    открытой с сообщением «Начало интервала должно быть раньше окончания.»,
+    у врача по-прежнему 7 слотов, новых слотов нет.
     """
     day = day_after(5)
+    expected_intervals = (
+        "09:00 — 09:30",
+        "09:30 — 10:00",
+        "10:00 — 10:30",
+        "10:30 — 11:00",
+        "11:00 — 11:30",
+        "14:00 — 14:30",
+        "14:30 — 15:00",
+    )
     open_manage_form(page, day)
 
-    submit_interval(page, start="11:00", end="11:30")
+    status = submit_interval(page, start="11:00", end="11:30")
 
+    assert status == 303
     expect(page.get_by_text("Создано слотов: 1.")).to_be_visible()
 
     rows = open_schedule(page, day)
     doctor_rows = rows.filter(has_text=DOCTOR_NAME)
-    expect(doctor_rows).to_have_count(7)
+    expect(doctor_rows).to_have_count(len(expected_intervals))
+    for index, interval in enumerate(expected_intervals):
+        expect(doctor_rows.nth(index)).to_contain_text(interval)
     new_row = doctor_rows.filter(has_text="11:00 — 11:30")
-    expect(new_row).to_have_count(1)
     expect(new_row.get_by_text("Свободно")).to_be_visible()
-    expect(doctor_rows.filter(has_text="10:30 — 11:00").get_by_text("Свободно")).to_be_visible()
+
+    open_manage_form(page, day)
+    status = submit_interval(page, start="10:30", end="10:30")
+
+    assert status == 422
+    expect(page.get_by_role("alert")).to_have_text("Начало интервала должно быть раньше окончания.")
+    expect(page.get_by_label("Начало интервала")).to_have_value("10:30")
+    expect(page.get_by_label("Окончание интервала")).to_have_value("10:30")
+
+    rows = open_schedule(page, day)
+    doctor_rows = rows.filter(has_text=DOCTOR_NAME)
+    expect(doctor_rows).to_have_count(len(expected_intervals))
+    expect(doctor_rows.filter(has_text="11:00 — 11:30")).to_have_count(1)
 
 
 def test_tc4_overlap_creates_no_slots_at_all(server: str, page: Page) -> None:
@@ -170,18 +208,22 @@ def test_tc4_overlap_creates_no_slots_at_all(server: str, page: Page) -> None:
     Данные: интервал 10:30–11:30 без перерыва — первый слот совпадает с существующим,
     второй 11:00–11:30 новый.
     Шаги: отправить форму, затем открыть расписание на эту дату.
-    Ожидаемый результат: форма возвращается с кодом 409 и сообщением «У врача уже есть
-    расписание на это время: <дата> 10:30–11:00.», введённые значения сохранены,
-    новый слот 11:00–11:30 не появился: у врача за день по-прежнему 6 слотов.
+    Ожидаемый результат: форма остаётся открытой и показывает сообщение «У врача уже
+    есть расписание на это время: <дата> 10:30–11:00.», введённые значения сохранены
+    (врач, дата, начало и окончание интервала), новый слот 11:00–11:30 не появился:
+    у врача за день по-прежнему 6 слотов.
     """
     day = day_after(5)
     open_manage_form(page, day)
 
-    submit_interval(page, start="10:30", end="11:30")
+    status = submit_interval(page, start="10:30", end="11:30")
 
+    assert status == 409
     expect(
         page.get_by_text(re.compile(r"У врача уже есть расписание на это время: .* 10:30–11:00\."))
     ).to_be_visible()
+    expect(page.get_by_label("Врач")).to_have_value(DOCTOR_ID)
+    expect(page.get_by_label("Дата")).to_have_value(day)
     expect(page.get_by_label("Начало интервала")).to_have_value("10:30")
     expect(page.get_by_label("Окончание интервала")).to_have_value("11:30")
 
